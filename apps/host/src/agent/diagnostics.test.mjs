@@ -145,12 +145,13 @@ function startFake(t, recorded, script, name) {
 }
 
 // Inspect only the PIDs created by this fixture. No name or synthetic PPID grants ownership.
-function scopedFixtureSampler(recorded, fullTimesOut, calls) {
+function scopedFixtureSampler(recorded, fullTimesOut, calls, receipts) {
   const ps = process.env.CINDY_TEST_CODEX_REAPER_PS
     ?? (process.platform === 'darwin' || fs.existsSync('/bin/ps') ? '/bin/ps' : '/usr/bin/ps');
   assert.ok(path.isAbsolute(ps));
   return (query, timeout) => {
     calls.push(query.kind);
+    const started = performance.now();
     if (query.kind === 'all' && fullTimesOut) {
       return { stdout: '', status: null, signal: 'SIGKILL',
         error: Object.assign(new Error('fixture full process scan timed out'), { code: 'ETIMEDOUT' }) };
@@ -158,6 +159,9 @@ function scopedFixtureSampler(recorded, fullTimesOut, calls) {
     const pids = query.kind === 'parents' ? query.pids : [...recorded];
     assert.ok(pids.every(pid => recorded.has(pid)));
     const result = spawnSync(ps, ['-p', pids.join(','), '-o', 'pid=,ppid='], { encoding: 'utf8', timeout });
+    // Only this fixture's PIDs are sampled. Keep failures attributable without changing the reaper's budget.
+    receipts.push({ query, timeout, durationMs: performance.now() - started,
+      status: result.status, signal: result.signal, error: result.error?.code, stdout: result.stdout });
     if (query.kind !== 'children' || result.status !== 0 || result.error) return result;
     const stdout = result.stdout.trim().split(/\r?\n/).map(line => line.trim().split(/\s+/).map(Number))
       .filter(([, parent]) => parent === query.parentPid).map(([pid]) => pid).join('\n');
@@ -199,9 +203,10 @@ for (const [mode, fullTimesOut] of [['scoped fixture', false], ['full scan times
       t.after(() => { for (const dispose of disposers) dispose?.(); });
 
       const calls = [];
-      const result = reapCodexToolTreesSync(native ? undefined : scopedFixtureSampler(recorded, fullTimesOut, calls));
+      const receipts = [];
+      const result = reapCodexToolTreesSync(native ? undefined : scopedFixtureSampler(recorded, fullTimesOut, calls, receipts));
       assert.equal(result.appServers, 1);
-      assert.equal(result.killedToolTrees, 1);
+      assert.equal(result.killedToolTrees, 1, JSON.stringify({ result, receipts }));
       assert.equal(result.scanFailed, fullTimesOut);
       assert.equal(result.fallbackUsed, fullTimesOut);
       assert.equal(result.unreapedAppServers, native ? 0 : 2);
